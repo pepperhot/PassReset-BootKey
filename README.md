@@ -3,6 +3,8 @@
 Clé USB bootable **maison** pour réinitialiser / déverrouiller les comptes Windows,
 avec une **interface graphique native** (Win32/C++), bootée via **Ventoy**.
 
+![license](https://img.shields.io/badge/license-MIT-green?style=flat-square) ![PRs](https://img.shields.io/badge/PRs-welcome-brightgreen?style=flat-square) ![C++](https://img.shields.io/badge/C%2B%2B-Win32-00599C?style=flat-square) ![WinPE](https://img.shields.io/badge/WinPE-bootable-black?style=flat-square)
+
 Reconstruit à partir du reverse-engineering de Lazesoft (RecoverySuiteDll) :
 on reproduit son schéma (WinPE + appli lancée par `winpeshl.ini` + moteur SAM),
 mais **100% natif, sans .NET ni dépendance**.
@@ -69,7 +71,21 @@ Résultat : `C:\WinPE_GUI\PassReset.iso`.
   Windows, ou vrai matériel.
 - Agis uniquement sur **tes** machines / comptes.
 
-## Pistes d'extension (même interface)
+## 🤝 Contribuer
 
-Clé produit (`DigitalProductId`), image/clone (`wimlib`/`dd`), partitions (`diskpart`),
-récupération (TestDisk/PhotoRec), réparation Windows/BCD (`bootrec`/`bcdedit`).
+Objectif : faire de ce projet **la référence open-source** du reset / de la maintenance
+Windows hors-ligne, 100 % native. **Vos Pull Requests sont les bienvenues !**
+
+Guide de contribution : [`CONTRIBUTING.md`](CONTRIBUTING.md) · structure du code &
+recompilation : [`GUIDE-GUI.md`](GUIDE-GUI.md).
+
+**Modules recherchés** : 🧲 image / clone de disque · 🗂️ récupération de fichiers
+(TestDisk/PhotoRec) · 🧩 partitions (`diskpart`) · 🛠️ réparation Windows/BCD
+(`bootrec`/`bcdedit`) · 👑 promotion administrateur · 🌐 i18n & thèmes visuels.
+
+Principe : **tout en Win32 natif** (pas de .NET/HTA → marche partout dans WinPE),
+non destructif par défaut, usage **autorisé uniquement**.
+
+## Licence
+
+Distribué sous licence [MIT](LICENSE) © pepperhot.
