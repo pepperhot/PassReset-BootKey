@@ -1,5 +1,9 @@
 # Password Reset BootKey
 
+> ✅ **Testé avec succès sur Windows 7, Windows 10 et Windows 11.**
+
+![Windows 7](https://img.shields.io/badge/Windows_7-%E2%9C%93_OK-0078D6?style=for-the-badge&logo=windows&logoColor=white) ![Windows 10](https://img.shields.io/badge/Windows_10-%E2%9C%93_OK-0078D6?style=for-the-badge&logo=windows10&logoColor=white) ![Windows 11](https://img.shields.io/badge/Windows_11-%E2%9C%93_OK-0078D6?style=for-the-badge&logo=windows11&logoColor=white)
+
 Clé USB bootable **maison** pour réinitialiser / déverrouiller les comptes Windows,
 avec une **interface graphique native** (Win32/C++), bootée via **Ventoy**.
 
