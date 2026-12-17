@@ -1,0 +1,29 @@
+# VMs de test (VMware / VirtualBox)
+vm/
+vm2/
+vm3/
+vm4/
+*.vmx
+*.vmxf
+*.nvram
+*.vmdk
+*.vmpl
+*.scoreboard
+vmware*.log
+vmware.log
+
+# Artefacts de build .NET (ancienne version WPF/WinForms)
+app/bin/
+app/obj/
+app/publish/
+
+# Images / disques (ne jamais committer)
+*.iso
+*.vhd
+*.vhdx
+*.wim
+*.hiv
+
+# divers
+preset_out.txt
+*.tmp
