@@ -12,12 +12,17 @@
 //
 // Sortie : toujours du JSON sur stdout.
 
+#include <winsock2.h>
+#include <ws2tcpip.h>
 #include <windows.h>
+#include <iphlpapi.h>
+#include <setupapi.h>
 #include <cstdio>
 #include <cstdint>
 #include <cstring>
 #include <string>
 #include <vector>
+#include <cpuid.h>
 
 static std::vector<uint8_t> g;   // contenu de la ruche
 static std::string g_path;       // chemin de la ruche
@@ -294,9 +299,40 @@ static int cmd_sysinfo(const char* soft) {
     return 0;
 }
 
+// ---- SPEC PC (meme logique que la GUI, sortie texte) ----
+static std::string goA(unsigned long long by){ unsigned long long mb=by>>20; unsigned gb=(unsigned)(mb>>10), t=(unsigned)(((mb%1024)*10)>>10); char b[32]; sprintf(b,"%u.%u Go",gb,t); return b; }
+static std::string cpuBrandA(){ unsigned a,b,c,d; char buf[49]={0}; if(!__get_cpuid(0x80000000u,&a,&b,&c,&d)||a<0x80000004u) return "(inconnu)"; unsigned* p=(unsigned*)buf; __get_cpuid(0x80000002u,&p[0],&p[1],&p[2],&p[3]); __get_cpuid(0x80000003u,&p[4],&p[5],&p[6],&p[7]); __get_cpuid(0x80000004u,&p[8],&p[9],&p[10],&p[11]); char* s=buf; while(*s==' ')s++; std::string cl(s); size_t q; while((q=cl.find("(R)"))!=std::string::npos) cl.erase(q,3); while((q=cl.find("(TM)"))!=std::string::npos) cl.erase(q,4); while((q=cl.find("  "))!=std::string::npos) cl.erase(q,1); while(!cl.empty()&&cl.back()==' ') cl.pop_back(); return cl; }
+struct SmbA{ std::string manuf,product,biosV,biosVer; };
+static SmbA readSMBa(){ SmbA r; UINT sz=GetSystemFirmwareTable('RSMB',0,0,0); if(sz<8) return r; std::vector<BYTE> buf(sz); if(GetSystemFirmwareTable('RSMB',0,buf.data(),sz)!=sz) return r; BYTE* p=&buf[8]; BYTE* end=&buf[0]+sz; while(p+4<=end){ BYTE type=p[0],len=p[1]; if(len<4) break; BYTE* strs=p+len; auto gs=[&](int idx)->std::string{ if(!idx) return ""; BYTE* s=strs; int i=1; while(s<end&&*s){ if(i==idx) return (char*)s; s+=strlen((char*)s)+1; i++; } return ""; }; if(type==0){ r.biosV=gs(p[4]); r.biosVer=gs(p[5]); } else if(type==1){ r.manuf=gs(p[4]); r.product=gs(p[5]); } BYTE* s=strs; while(s<end-1&&(s[0]||s[1])) s++; s+=2; p=s; if(type==127) break; } return r; }
+static std::string gpuNameA(){ const GUID disp={0x4d36e968,0xe325,0x11ce,{0xbf,0xc1,0x08,0x00,0x2b,0xe1,0x03,0x18}}; HDEVINFO h=SetupDiGetClassDevsA(&disp,0,0,DIGCF_PRESENT); if(h==INVALID_HANDLE_VALUE) return "?"; SP_DEVINFO_DATA d; d.cbSize=sizeof d; std::string res; for(DWORD i=0; SetupDiEnumDeviceInfo(h,i,&d); i++){ char b[256]=""; if(SetupDiGetDeviceRegistryPropertyA(h,&d,SPDRP_FRIENDLYNAME,0,(PBYTE)b,sizeof b,0)||SetupDiGetDeviceRegistryPropertyA(h,&d,SPDRP_DEVICEDESC,0,(PBYTE)b,sizeof b,0)) if(b[0]){ if(!res.empty()) res+=" / "; res+=b; } } SetupDiDestroyDeviceInfoList(h); return res.empty()?"?":res; }
+static void netLinesA(std::vector<std::string>& out){ ULONG sz=0, fl=GAA_FLAG_SKIP_DNS_SERVER|GAA_FLAG_SKIP_MULTICAST|GAA_FLAG_SKIP_ANYCAST; GetAdaptersAddresses(AF_UNSPEC,fl,0,0,&sz); if(!sz) return; std::vector<BYTE> buf(sz); IP_ADAPTER_ADDRESSES* a=(IP_ADAPTER_ADDRESSES*)buf.data(); if(GetAdaptersAddresses(AF_UNSPEC,fl,0,a,&sz)!=NO_ERROR) return; for(; a; a=a->Next){ if(a->IfType==IF_TYPE_SOFTWARE_LOOPBACK||a->PhysicalAddressLength==0) continue; char mac[48]=""; for(ULONG i=0;i<a->PhysicalAddressLength;i++){ char hx[8]; sprintf(hx,i?"-%02X":"%02X",a->PhysicalAddress[i]); strcat(mac,hx); } std::string ip; for(IP_ADAPTER_UNICAST_ADDRESS* u=a->FirstUnicastAddress;u;u=u->Next) if(u->Address.lpSockaddr->sa_family==AF_INET){ BYTE* o=(BYTE*)&((sockaddr_in*)u->Address.lpSockaddr)->sin_addr; char ib[32]; sprintf(ib,"%u.%u.%u.%u",o[0],o[1],o[2],o[3]); ip=ib; break; } char nm[256]=""; if(a->FriendlyName) WideCharToMultiByte(CP_ACP,0,a->FriendlyName,-1,nm,256,0,0); std::string line=std::string("    ")+nm+"  MAC "+mac; if(!ip.empty()) line+="  IP "+ip; out.push_back(line); } }
+static int cmd_spec(){
+    char cn[256]=""; DWORD cl=256; GetComputerNameA(cn,&cl);
+    SmbA sm=readSMBa();
+    typedef BOOL(WINAPI* PGFT)(int*); PGFT gft=(PGFT)GetProcAddress(GetModuleHandleW(L"kernel32"),"GetFirmwareType"); int ft=0; const char* fw="?"; if(gft&&gft(&ft)) fw=ft==2?"UEFI":ft==1?"BIOS (Legacy)":"?";
+    SYSTEM_INFO si; GetNativeSystemInfo(&si); const char* arch=si.wProcessorArchitecture==9?"x64":si.wProcessorArchitecture==12?"ARM64":si.wProcessorArchitecture==0?"x86":"?";
+    MEMORYSTATUSEX ms; ms.dwLength=sizeof ms; GlobalMemoryStatusEx(&ms);
+    printf("+----------------------------------------------------------+\n");
+    printf("|  SPEC PC   //   machine ou la cle est bootee              |\n");
+    printf("+----------------------------------------------------------+\n");
+    printf("  Nom      : %s\n", cn);
+    if(!(sm.manuf.empty()&&sm.product.empty())) printf("  Machine  : %s %s\n", sm.manuf.c_str(), sm.product.c_str());
+    if(!sm.biosV.empty()) printf("  BIOS     : %s %s  (%s)\n", sm.biosV.c_str(), sm.biosVer.c_str(), fw); else printf("  Firmware : %s\n", fw);
+    printf("  CPU      : %s  (%u threads, %s)\n", cpuBrandA().c_str(), si.dwNumberOfProcessors, arch);
+    printf("  GPU      : %s\n", gpuNameA().c_str());
+    printf("  RAM      : %s\n", goA(ms.ullTotalPhys).c_str());
+    std::vector<std::string> nets; netLinesA(nets);
+    printf("  Reseau   :\n"); if(nets.empty()) printf("    (aucune carte active)\n"); else for(auto& n:nets) printf("%s\n", n.c_str());
+    printf("  Disques  :\n"); DWORD m=GetLogicalDrives();
+    for(char L='A';L<='Z';L++){ if(!(m&(1u<<(L-'A')))) continue; char root[4]={L,':','\\',0}; UINT dt=GetDriveTypeA(root); if(dt!=DRIVE_FIXED&&dt!=DRIVE_REMOVABLE) continue; ULARGE_INTEGER tot={}, fre={}; GetDiskFreeSpaceExA(root,0,&tot,&fre); if(tot.QuadPart==0 && dt==DRIVE_REMOVABLE) continue; char lab[64]="",fs[16]=""; GetVolumeInformationA(root,lab,64,0,0,0,fs,16); std::string line=std::string("    ")+L+":  "+goA(tot.QuadPart)+"  "+(fs[0]?fs:"?")+"  (libre "+goA(fre.QuadPart)+")"; if(lab[0]) line+=std::string("  [")+lab+"]"; if(dt==DRIVE_REMOVABLE) line+="  (amovible)"; printf("%s\n", line.c_str()); }
+    printf("+----------------------------------------------------------+\n");
+    return 0;
+}
+
 int main(int argc, char** argv) {
     if (argc >= 3 && !strcmp(argv[1], "key")) return cmd_key(argv[2]);
     if (argc >= 3 && !strcmp(argv[1], "sysinfo")) return cmd_sysinfo(argv[2]);
+    if (argc >= 2 && !strcmp(argv[1], "spec")) return cmd_spec();
     if (argc >= 2 && !strcmp(argv[1], "scan")) return cmd_scan();
     if (argc >= 3 && !strcmp(argv[1], "list")) return cmd_list(argv[2]);
     if (argc >= 4 && !strcmp(argv[1], "blank")) return cmd_blank(argv[2], argv[3]);

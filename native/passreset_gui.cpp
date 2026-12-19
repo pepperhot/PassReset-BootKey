@@ -6,11 +6,16 @@
 //
 // Compile : g++ -O2 -static -static-libgcc -static-libstdc++ -mwindows passreset_gui.cpp -o passreset_gui.exe -lgdi32 -luser32
 
+#include <winsock2.h>
+#include <ws2tcpip.h>
 #include <windows.h>
+#include <iphlpapi.h>
+#include <setupapi.h>
 #include <cstdint>
 #include <cstring>
 #include <string>
 #include <vector>
+#include <cpuid.h>
 
 // ===================== MOTEUR : ruche de registre =====================
 struct Hive {
@@ -123,6 +128,7 @@ static std::wstring productKey(const std::string& sam){ Hive h; if(!h.load(softP
 #define ID_KEY    1011
 #define ID_SYSINFO 1012
 #define ID_ADMIN  1013
+#define ID_SPEC   1014
 #define ID_RCMD   1007
 #define ID_REBOOT 1008
 #define ID_OFF    1009
@@ -184,6 +190,83 @@ static void doSysInfo(){ std::string sam=curSam(); if(sam.empty()){ MessageBoxW(
     logln(L"      Edition : "+h.strValue(cv,"EditionID"));
     logln(L"      Owner   : "+h.strValue(cv,"RegisteredOwner")); }
 
+// ---- MODULE : specs materiel de la machine (natif : CPUID, SMBIOS, memoire, disques) ----
+static std::wstring A2W(const char* s){ if(!s||!*s) return L""; int n=MultiByteToWideChar(CP_ACP,0,s,-1,0,0); std::wstring w(n>0?n-1:0,0); if(n>0) MultiByteToWideChar(CP_ACP,0,s,-1,&w[0],n); return w; }
+static std::wstring goStr(unsigned long long by){ unsigned long long mb=by>>20; unsigned gb=(unsigned)(mb>>10); unsigned t=(unsigned)(((mb%1024)*10)>>10); wchar_t b[32]; wsprintfW(b,L"%u.%u Go",gb,t); return b; }
+static std::wstring cpuBrand(){ unsigned a,b,c,d; char buf[49]={0};
+    if(!__get_cpuid(0x80000000,&a,&b,&c,&d)||a<0x80000004) return L"(CPU inconnu)";
+    unsigned* p=(unsigned*)buf; __get_cpuid(0x80000002,&p[0],&p[1],&p[2],&p[3]);
+    __get_cpuid(0x80000003,&p[4],&p[5],&p[6],&p[7]); __get_cpuid(0x80000004,&p[8],&p[9],&p[10],&p[11]);
+    char* s=buf; while(*s==' ') s++;
+    std::string cl(s); size_t q;                       // nettoyage : (R) (TM) espaces doubles
+    while((q=cl.find("(R)"))!=std::string::npos) cl.erase(q,3);
+    while((q=cl.find("(TM)"))!=std::string::npos) cl.erase(q,4);
+    while((q=cl.find("  "))!=std::string::npos) cl.erase(q,1);
+    while(!cl.empty()&&cl.back()==' ') cl.pop_back();
+    return A2W(cl.c_str()); }
+struct Smb{ std::wstring manuf,product,biosV,biosVer; };
+static Smb readSMBIOS(){ Smb r; UINT sz=GetSystemFirmwareTable('RSMB',0,0,0); if(sz<8) return r;
+    std::vector<BYTE> buf(sz); if(GetSystemFirmwareTable('RSMB',0,buf.data(),sz)!=sz) return r;
+    DWORD tlen; memcpy(&tlen,&buf[4],4); BYTE* p=&buf[8]; BYTE* end=&buf[0]+sz;
+    if((size_t)8+tlen<=sz) end=&buf[8]+tlen;
+    while(p+4<=end){ BYTE type=p[0],len=p[1]; if(len<4) break; BYTE* strs=p+len;
+        auto gs=[&](int idx)->std::wstring{ if(idx==0) return L""; BYTE* s=strs; int i=1; while(s<end&&*s){ if(i==idx) return A2W((char*)s); s+=strlen((char*)s)+1; i++; } return L""; };
+        if(type==0){ r.biosV=gs(p[4]); r.biosVer=gs(p[5]); } else if(type==1){ r.manuf=gs(p[4]); r.product=gs(p[5]); }
+        BYTE* s=strs; while(s<end-1&&(s[0]||s[1])) s++; s+=2; p=s; if(type==127) break; }
+    return r; }
+static std::wstring gpuName(){ // SetupAPI : nom materiel reel (marche meme en WinPE, sans pilote)
+    const GUID disp={0x4d36e968,0xe325,0x11ce,{0xbf,0xc1,0x08,0x00,0x2b,0xe1,0x03,0x18}};
+    HDEVINFO h=SetupDiGetClassDevsW(&disp,0,0,DIGCF_PRESENT); if(h==INVALID_HANDLE_VALUE) return L"?";
+    SP_DEVINFO_DATA d; d.cbSize=sizeof d; std::wstring res;
+    for(DWORD i=0; SetupDiEnumDeviceInfo(h,i,&d); i++){ wchar_t b[256]=L"";
+        if(SetupDiGetDeviceRegistryPropertyW(h,&d,SPDRP_FRIENDLYNAME,0,(PBYTE)b,sizeof b,0)||SetupDiGetDeviceRegistryPropertyW(h,&d,SPDRP_DEVICEDESC,0,(PBYTE)b,sizeof b,0))
+            if(b[0]){ if(!res.empty()) res+=L" / "; res+=b; } }
+    SetupDiDestroyDeviceInfoList(h); return res.empty()?L"?":res; }
+static void netLines(std::vector<std::wstring>& out){ // IP Helper : nom + MAC + IPv4
+    ULONG sz=0, fl=GAA_FLAG_SKIP_DNS_SERVER|GAA_FLAG_SKIP_MULTICAST|GAA_FLAG_SKIP_ANYCAST;
+    GetAdaptersAddresses(AF_UNSPEC,fl,0,0,&sz); if(!sz) return;
+    std::vector<BYTE> buf(sz); IP_ADAPTER_ADDRESSES* a=(IP_ADAPTER_ADDRESSES*)buf.data();
+    if(GetAdaptersAddresses(AF_UNSPEC,fl,0,a,&sz)!=NO_ERROR) return;
+    for(; a; a=a->Next){ if(a->IfType==IF_TYPE_SOFTWARE_LOOPBACK||a->PhysicalAddressLength==0) continue;
+        wchar_t mac[48]=L""; for(ULONG i=0;i<a->PhysicalAddressLength;i++){ wchar_t hx[8]; wsprintfW(hx,i?L"-%02X":L"%02X",a->PhysicalAddress[i]); wcscat(mac,hx); }
+        std::wstring ip; for(IP_ADAPTER_UNICAST_ADDRESS* u=a->FirstUnicastAddress;u;u=u->Next)
+            if(u->Address.lpSockaddr->sa_family==AF_INET){ BYTE* o=(BYTE*)&((sockaddr_in*)u->Address.lpSockaddr)->sin_addr; wchar_t ib[32]; wsprintfW(ib,L"%u.%u.%u.%u",o[0],o[1],o[2],o[3]); ip=ib; break; }
+        std::wstring nm=a->FriendlyName?a->FriendlyName:L"?";
+        std::wstring line=L"     "+nm+L"  MAC "+mac; if(!ip.empty()) line+=L"  IP "+ip; else if(a->OperStatus!=IfOperStatusUp) line+=L"  (hors ligne)";
+        out.push_back(line); } }
+static void doSpec(){
+    logln(L"");
+    logln(L"  +----------------------------------------------------------+");
+    logln(L"  |  SPEC PC   //   machine ou la cle est bootee              |");
+    logln(L"  +----------------------------------------------------------+");
+    wchar_t cn[256]=L""; DWORD cl=256; GetComputerNameW(cn,&cl);
+    Smb sm=readSMBIOS();
+    typedef BOOL(WINAPI* PGFT)(int*); PGFT gft=(PGFT)GetProcAddress(GetModuleHandleW(L"kernel32"),"GetFirmwareType");
+    int ft=0; const wchar_t* fw=L"?"; if(gft&&gft(&ft)) fw=ft==2?L"UEFI":ft==1?L"BIOS (Legacy)":L"?";
+    SYSTEM_INFO si; GetNativeSystemInfo(&si);
+    const wchar_t* arch=si.wProcessorArchitecture==9?L"x64":si.wProcessorArchitecture==12?L"ARM64":si.wProcessorArchitecture==0?L"x86":L"?";
+    MEMORYSTATUSEX ms; ms.dwLength=sizeof ms; GlobalMemoryStatusEx(&ms);
+    logln(std::wstring(L"   Nom      : ")+cn);
+    if(!(sm.manuf.empty()&&sm.product.empty())) logln(L"   Machine  : "+sm.manuf+L" "+sm.product);
+    if(!sm.biosV.empty()) logln(L"   BIOS     : "+sm.biosV+L" "+sm.biosVer+L"  ("+fw+L")"); else logln(std::wstring(L"   Firmware : ")+fw);
+    wchar_t cpu[200]; wsprintfW(cpu,L"   CPU      : %s  (%u threads, %s)",cpuBrand().c_str(),si.dwNumberOfProcessors,arch); logln(cpu);
+    logln(L"   GPU      : "+gpuName());
+    logln(L"   RAM      : "+goStr(ms.ullTotalPhys));
+    std::vector<std::wstring> nets; netLines(nets);
+    logln(L"   Reseau   :"); if(nets.empty()) logln(L"     (aucune carte active)"); else for(auto& n:nets) logln(n);
+    logln(L"   Disques  :"); DWORD m=GetLogicalDrives();
+    for(char Lx='A';Lx<='Z';Lx++){ if(!(m&(1u<<(Lx-'A')))) continue;
+        wchar_t root[4]={(wchar_t)Lx,L':',L'\\',0}; UINT dt=GetDriveTypeW(root);
+        if(dt!=DRIVE_FIXED&&dt!=DRIVE_REMOVABLE) continue;
+        ULARGE_INTEGER tot={}, fre={}; GetDiskFreeSpaceExW(root,0,&tot,&fre);
+        if(tot.QuadPart==0 && dt==DRIVE_REMOVABLE) continue; // lecteur amovible sans media
+        wchar_t lab[64]=L"",fs[16]=L""; GetVolumeInformationW(root,lab,64,0,0,0,fs,16);
+        std::wstring line=L"     "; line+=(wchar_t)Lx; line+=L":  "+goStr(tot.QuadPart)+L"  "+(fs[0]?fs:L"?")+L"  (libre "+goStr(fre.QuadPart)+L")";
+        if(lab[0]) line+=std::wstring(L"  [")+lab+L"]"; if(dt==DRIVE_REMOVABLE) line+=L"  (amovible)";
+        logln(line); }
+    logln(L"  +----------------------------------------------------------+");
+}
+
 static HWND mk(const wchar_t* cls,const wchar_t* txt,DWORD st,int x,int y,int w,int h,HWND p,int id,HFONT f){
     HWND c=CreateWindowExW(0,cls,txt,WS_CHILD|WS_VISIBLE|st,x,y,w,h,p,(HMENU)(INT_PTR)id,0,0);
     SendMessageW(c,WM_SETFONT,(WPARAM)(f?f:hMono),TRUE); return c; }
@@ -217,15 +300,26 @@ static LRESULT CALLBACK WndProc(HWND hwnd,UINT msg,WPARAM wp,LPARAM lp){
         mk(L"BUTTON",L"[ DEVERROUILLER ]",BS_OWNERDRAW,200,500,180,30,hwnd,ID_UNLOCK,hMono);
         mk(L"BUTTON",L"[ TOUT ]",BS_OWNERDRAW,386,500,120,30,hwnd,ID_ALL,hMono);
         mk(L"STATIC",L"[4] MODULES",SS_LEFT,14,540,300,18,hwnd,0,hMono);
-        mk(L"BUTTON",L"[ CLE PRODUIT ]",BS_OWNERDRAW,14,560,180,30,hwnd,ID_KEY,hMono);
-        mk(L"BUTTON",L"[ INFOS SYSTEME ]",BS_OWNERDRAW,200,560,180,30,hwnd,ID_SYSINFO,hMono);
-        mk(L"BUTTON",L"[ ACTIVER ADMIN ]",BS_OWNERDRAW,386,560,180,30,hwnd,ID_ADMIN,hMono);
+        mk(L"BUTTON",L"[ CLE PRODUIT ]",BS_OWNERDRAW,14,560,145,30,hwnd,ID_KEY,hMono);
+        mk(L"BUTTON",L"[ INFOS SYS ]",BS_OWNERDRAW,164,560,145,30,hwnd,ID_SYSINFO,hMono);
+        mk(L"BUTTON",L"[ ACTIVER ADMIN ]",BS_OWNERDRAW,314,560,145,30,hwnd,ID_ADMIN,hMono);
+        mk(L"BUTTON",L"[ SPEC PC ]",BS_OWNERDRAW,464,560,145,30,hwnd,ID_SPEC,hMono);
         mk(L"STATIC",L">> JOURNAL",SS_LEFT,620,168,200,18,hwnd,0,hMono);
         hLog=mk(L"EDIT",L"",ES_MULTILINE|ES_READONLY|WS_VSCROLL|WS_BORDER,620,188,390,402,hwnd,ID_LOG,hMono);
         hStatus=mk(L"STATIC",L"PRET.",SS_LEFT,14,600,560,18,hwnd,0,hMono);
         mk(L"BUTTON",L"[ CMD ]",BS_OWNERDRAW,620,598,110,28,hwnd,ID_RCMD,hMono);
         mk(L"BUTTON",L"[ REBOOT ]",BS_OWNERDRAW,740,598,120,28,hwnd,ID_REBOOT,hMono);
         mk(L"BUTTON",L"[ SHUTDOWN ]",BS_OWNERDRAW,870,598,140,28,hwnd,ID_OFF,hMono);
+        return 0; }
+    case WM_SIZE:{                                  // le journal remplit la fenetre (plus de debordement / vide)
+        if(!hLog) break;
+        int W=LOWORD(lp), H=HIWORD(lp);
+        int jx=620, jy=188, mR=22, by=H-42;
+        MoveWindow(hLog, jx, jy, (W-jx-mR), (by-14-jy), TRUE);
+        MoveWindow(GetDlgItem(hwnd,ID_RCMD),   jx,     by, 110,28, TRUE);
+        MoveWindow(GetDlgItem(hwnd,ID_REBOOT), jx+120, by, 120,28, TRUE);
+        MoveWindow(GetDlgItem(hwnd,ID_OFF),    jx+250, by, 140,28, TRUE);
+        if(hStatus) MoveWindow(hStatus, 14, by+4, 560, 18, TRUE);
         return 0; }
     case WM_COMMAND:{ int id=LOWORD(wp);
         if(id==ID_SCAN){ doScan(); doList(); }
@@ -236,6 +330,7 @@ static LRESULT CALLBACK WndProc(HWND hwnd,UINT msg,WPARAM wp,LPARAM lp){
         else if(id==ID_KEY) doKey();
         else if(id==ID_SYSINFO) doSysInfo();
         else if(id==ID_ADMIN) doAdmin();
+        else if(id==ID_SPEC) doSpec();
         else if(id==ID_RCMD) ShellExecuteW(0,0,L"cmd.exe",0,0,SW_SHOW);
         else if(id==ID_REBOOT){ if(MessageBoxW(0,L"Redemarrer ?",L"",MB_YESNO)==IDYES){ STARTUPINFOW si={sizeof si}; PROCESS_INFORMATION pi; wchar_t c[]=L"wpeutil reboot"; CreateProcessW(0,c,0,0,0,0,0,0,&si,&pi);} }
         else if(id==ID_OFF){ if(MessageBoxW(0,L"Eteindre ?",L"",MB_YESNO)==IDYES){ STARTUPINFOW si={sizeof si}; PROCESS_INFORMATION pi; wchar_t c[]=L"wpeutil shutdown"; CreateProcessW(0,c,0,0,0,0,0,0,&si,&pi);} }
