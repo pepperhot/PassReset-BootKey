@@ -149,7 +149,8 @@ static std::string nameJson(size_t pos, size_t bytes) {
 // offsets V/F (cf. reverse)
 static const size_t V_NAME_OFF = 0x0C, V_NAME_LEN = 0x10, V_LM_LEN = 0xA0, V_NT_LEN = 0xAC, V_HDR = 0xCC;
 static const size_t F_ACB = 0x38;
-static const uint16_t ACB_DISABLED = 0x0001, ACB_AUTOLOCK = 0x0400;
+static const uint16_t ACB_DISABLED = 0x0001, ACB_AUTOLOCK = 0x0400, ACB_PWNOEXP = 0x0200;
+static const size_t F_PWDLASTSET = 0x18;
 
 static bool isRidKey(const std::string& s) {
     if (s.size() != 8) return false;
@@ -258,6 +259,21 @@ static int cmd_unlock(const char* sam, const char* ridKey) {
     return 0;
 }
 
+static int cmd_noexp(const char* sam, const char* ridKey) {
+    if (loadHive(sam)) return 1;
+    const char* err = nullptr; size_t nk = userKey(ridKey, err);
+    if (nk == (size_t)-1) { printf("{\"ok\":false,\"msg\":\"%s\"}", err); return 1; }
+    size_t fp, fl;
+    if (!getValue(nk, "F", fp, fl)) { printf("{\"ok\":false,\"msg\":\"valeur F introuvable\"}"); return 1; }
+    uint16_t acb = u16(fp + F_ACB), before = acb;
+    acb &= ~(ACB_DISABLED | ACB_AUTOLOCK); acb |= ACB_PWNOEXP; put16(fp + F_ACB, acb);
+    uint64_t pls; memcpy(&pls, &g[fp + F_PWDLASTSET], 8); uint64_t before_pls = pls;
+    if (pls == 0) { FILETIME ft; GetSystemTimeAsFileTime(&ft); uint64_t now = ((uint64_t)ft.dwHighDateTime << 32) | ft.dwLowDateTime; memcpy(&g[fp + F_PWDLASTSET], &now, 8); pls = now; }
+    if (!writeAll(sam, g)) { printf("{\"ok\":false,\"msg\":\"ecriture SAM echouee\"}"); return 1; }
+    printf("{\"ok\":true,\"msg\":\"ACB 0x%04X -> 0x%04X, pwdLastSet 0x%llX -> 0x%llX\"}", before, acb, (unsigned long long)before_pls, (unsigned long long)pls);
+    return 0;
+}
+
 // ---- cle produit (DigitalProductId) ----
 static std::string decodeKeyAt(size_t pos, size_t len) {
     if (len < 67) return "(non trouvee)";
@@ -337,6 +353,7 @@ int main(int argc, char** argv) {
     if (argc >= 3 && !strcmp(argv[1], "list")) return cmd_list(argv[2]);
     if (argc >= 4 && !strcmp(argv[1], "blank")) return cmd_blank(argv[2], argv[3]);
     if (argc >= 4 && !strcmp(argv[1], "unlock")) return cmd_unlock(argv[2], argv[3]);
+    if (argc >= 4 && !strcmp(argv[1], "noexp")) return cmd_noexp(argv[2], argv[3]);
     printf("{\"ok\":false,\"msg\":\"usage: passreset scan|list <SAM>|blank <SAM> <RID>|unlock <SAM> <RID>\"}");
     return 2;
 }

@@ -60,7 +60,8 @@ struct Hive {
         std::wstring s((const wchar_t*)&d[p], l/2); while(!s.empty()&&s.back()==0) s.pop_back(); return s; }
 };
 static const size_t V_NAME_OFF=0x0C,V_NAME_LEN=0x10,V_LM=0xA0,V_NT=0xAC,V_HDR=0xCC,F_ACB=0x38;
-static const uint16_t ACB_DISABLED=0x0001,ACB_AUTOLOCK=0x0400;
+static const uint16_t ACB_DISABLED=0x0001,ACB_AUTOLOCK=0x0400,ACB_PWNOEXP=0x0200;
+static const size_t F_PWDLASTSET=0x18;
 
 struct UserRow { unsigned rid; std::string key; std::wstring name; bool admin; std::wstring state; };
 struct Install { std::string sam; std::wstring label; };
@@ -103,6 +104,15 @@ static bool unlockAcc(const std::string& sam,const std::string& key,std::wstring
     uint16_t acb=h.u16(fp+F_ACB),b=acb; acb&=~(ACB_DISABLED|ACB_AUTOLOCK); h.put16(fp+F_ACB,acb);
     if(!h.save()){msg=L"ecriture SAM echouee";return false;}
     wchar_t m[96]; wsprintfW(m,L"ACB 0x%04X -> 0x%04X (actif)",b,acb); msg=m; return true; }
+static bool neverExpire(const std::string& sam,const std::string& key,std::wstring& msg){ Hive h; if(!h.load(sam)){msg=L"lecture SAM";return false;}
+    size_t u=h.path4("SAM","Domains","Account","Users"); if(u==(size_t)-1){msg=L"Users introuvable";return false;}
+    size_t nk=h.findSub(u,key); if(nk==(size_t)-1){msg=L"compte introuvable";return false;}
+    size_t fp,fl; if(!h.value(nk,"F",fp,fl)){msg=L"valeur F introuvable";return false;}
+    uint16_t acb=h.u16(fp+F_ACB),b=acb; acb&=~(ACB_DISABLED|ACB_AUTOLOCK); acb|=ACB_PWNOEXP; h.put16(fp+F_ACB,acb);
+    uint64_t pls; memcpy(&pls,&h.d[fp+F_PWDLASTSET],8);               // "doit changer a la prochaine connexion" : pwdLastSet==0
+    if(pls==0){ FILETIME ft; GetSystemTimeAsFileTime(&ft); uint64_t now=((uint64_t)ft.dwHighDateTime<<32)|ft.dwLowDateTime; memcpy(&h.d[fp+F_PWDLASTSET],&now,8); }
+    if(!h.save()){msg=L"ecriture SAM echouee";return false;}
+    wchar_t m[112]; wsprintfW(m,L"ACB 0x%04X -> 0x%04X (verrou leve, mdp sans expiration)",b,acb); msg=m; return true; }
 
 // ---- MODULE : cle produit (DigitalProductId) ----
 static std::wstring decodeKey(const uint8_t* dpid,size_t len){
@@ -129,6 +139,9 @@ static std::wstring productKey(const std::string& sam){ Hive h; if(!h.load(softP
 #define ID_SYSINFO 1012
 #define ID_ADMIN  1013
 #define ID_SPEC   1014
+#define ID_NOEXP  1015
+#define ID_REPORT 1016
+#define ID_SETPW  1017
 #define ID_RCMD   1007
 #define ID_REBOOT 1008
 #define ID_OFF    1009
@@ -267,6 +280,34 @@ static void doSpec(){
     logln(L"  +----------------------------------------------------------+");
 }
 
+// ---- MODULE : lever verrouillage + mot de passe sans expiration ----
+static void doNeverExpire(){ std::string sam=curSam(); if(sam.empty()){ MessageBoxW(0,L"Choisis une cible.",L"",MB_OK); return; }
+    UserRow* usr=selUser(); if(!usr){ MessageBoxW(0,L"Choisis un compte.",L"",MB_OK); return; }
+    if(MessageBoxW(0,(std::wstring(L"Lever le verrou + mot de passe sans expiration sur \"")+usr->name+L"\" ?").c_str(),L"Confirmer",MB_YESNO|MB_ICONWARNING)!=IDYES) return;
+    std::wstring m; bool ok=neverExpire(sam,usr->key,m); logln(L"    > "+m);
+    logln(std::wstring(L"[")+(ok?L"OK":L"KO")+L"] anti-expiration : "+usr->name); doList(); }
+
+// ---- MODULE : export du rapport (.txt) sur la cle ----
+static std::string reportDir(){ DWORD m=GetLogicalDrives();        // 1er lecteur amovible avec media, sinon dossier de l'exe
+    for(char L='A';L<='Z';L++){ if(!(m&(1u<<(L-'A')))) continue; char r[4]={L,':','\\',0};
+        if(GetDriveTypeA(r)==DRIVE_REMOVABLE){ ULARGE_INTEGER t={},f={}; if(GetDiskFreeSpaceExA(r,0,&t,&f)&&t.QuadPart>0) return std::string(r); } }
+    char ex[MAX_PATH]; GetModuleFileNameA(0,ex,MAX_PATH); std::string s=ex; size_t p=s.rfind('\\'); return p==std::string::npos?std::string(".\\"):s.substr(0,p+1); }
+static void doReport(){ SYSTEMTIME st; GetLocalTime(&st);
+    char fn[128]; wsprintfA(fn,"PassReset-rapport-%04u%02u%02u-%02u%02u%02u.txt",st.wYear,st.wMonth,st.wDay,st.wHour,st.wMinute,st.wSecond);
+    std::string full=reportDir()+fn;
+    std::wstring body=L"==== PASSWORD RESET BOOTKEY - RAPPORT ====\r\n";
+    wchar_t when[80]; wsprintfW(when,L"Date : %04u-%02u-%02u %02u:%02u:%02u\r\n\r\n",st.wYear,st.wMonth,st.wDay,st.wHour,st.wMinute,st.wSecond); body+=when;
+    body+=L"----- COMPTES (cible courante) -----\r\n";
+    if(g_users.empty()) body+=L"(aucun / lancer SCAN)\r\n";
+    else for(auto& usr:g_users){ wchar_t l[300]; wsprintfW(l,L"RID %-6u  %-24s  %-6s  %s\r\n",usr.rid,usr.name.c_str(),usr.admin?L"ADMIN":L"",usr.state.c_str()); body+=l; }
+    body+=L"\r\n----- JOURNAL -----\r\n";
+    int n=GetWindowTextLengthW(hLog); std::wstring jr(n,0); if(n>0) GetWindowTextW(hLog,&jr[0],n+1); body+=jr; body+=L"\r\n";
+    int u=WideCharToMultiByte(CP_UTF8,0,body.c_str(),-1,0,0,0,0); std::string utf(u>0?u-1:0,0); if(u>0) WideCharToMultiByte(CP_UTF8,0,body.c_str(),-1,&utf[0],u,0,0);
+    HANDLE hf=CreateFileA(full.c_str(),GENERIC_WRITE,0,0,CREATE_ALWAYS,0,0);
+    if(hf==INVALID_HANDLE_VALUE){ logln(L"[!] Ecriture rapport impossible dans "+A2W(full.c_str())); return; }
+    const unsigned char bom[3]={0xEF,0xBB,0xBF}; DWORD wr; WriteFile(hf,bom,3,&wr,0); WriteFile(hf,utf.data(),(DWORD)utf.size(),&wr,0); CloseHandle(hf);
+    logln(L"[RAPPORT] enregistre : "+A2W(full.c_str())); setStatus(L"RAPPORT ENREGISTRE"); }
+
 static HWND mk(const wchar_t* cls,const wchar_t* txt,DWORD st,int x,int y,int w,int h,HWND p,int id,HFONT f){
     HWND c=CreateWindowExW(0,cls,txt,WS_CHILD|WS_VISIBLE|st,x,y,w,h,p,(HMENU)(INT_PTR)id,0,0);
     SendMessageW(c,WM_SETFONT,(WPARAM)(f?f:hMono),TRUE); return c; }
@@ -296,14 +337,16 @@ static LRESULT CALLBACK WndProc(HWND hwnd,UINT msg,WPARAM wp,LPARAM lp){
         mk(L"STATIC",L"[2] COMPTES  RID / USER / ADMIN / ETAT",SS_LEFT,14,222,420,18,hwnd,0,hMono);
         hUsers=mk(L"LISTBOX",L"",LBS_NOTIFY|WS_VSCROLL|WS_BORDER,14,242,560,230,hwnd,ID_USERS,hMono);
         mk(L"STATIC",L"[3] ACTION SUR LE COMPTE",SS_LEFT,14,480,300,18,hwnd,0,hMono);
-        mk(L"BUTTON",L"[ MDP A BLANC ]",BS_OWNERDRAW,14,500,180,30,hwnd,ID_BLANK,hMono);
-        mk(L"BUTTON",L"[ DEVERROUILLER ]",BS_OWNERDRAW,200,500,180,30,hwnd,ID_UNLOCK,hMono);
-        mk(L"BUTTON",L"[ TOUT ]",BS_OWNERDRAW,386,500,120,30,hwnd,ID_ALL,hMono);
+        mk(L"BUTTON",L"[ MDP A BLANC ]",BS_OWNERDRAW,14,500,145,30,hwnd,ID_BLANK,hMono);
+        mk(L"BUTTON",L"[ DEVERROUILLER ]",BS_OWNERDRAW,163,500,160,30,hwnd,ID_UNLOCK,hMono);
+        mk(L"BUTTON",L"[ TOUT ]",BS_OWNERDRAW,327,500,78,30,hwnd,ID_ALL,hMono);
+        mk(L"BUTTON",L"[ NE PAS EXPIRER ]",BS_OWNERDRAW,409,500,198,30,hwnd,ID_NOEXP,hMono);
         mk(L"STATIC",L"[4] MODULES",SS_LEFT,14,540,300,18,hwnd,0,hMono);
         mk(L"BUTTON",L"[ CLE PRODUIT ]",BS_OWNERDRAW,14,560,145,30,hwnd,ID_KEY,hMono);
         mk(L"BUTTON",L"[ INFOS SYS ]",BS_OWNERDRAW,164,560,145,30,hwnd,ID_SYSINFO,hMono);
         mk(L"BUTTON",L"[ ACTIVER ADMIN ]",BS_OWNERDRAW,314,560,145,30,hwnd,ID_ADMIN,hMono);
         mk(L"BUTTON",L"[ SPEC PC ]",BS_OWNERDRAW,464,560,145,30,hwnd,ID_SPEC,hMono);
+        mk(L"BUTTON",L"[ RAPPORT ]",BS_OWNERDRAW,14,595,145,28,hwnd,ID_REPORT,hMono);
         mk(L"STATIC",L">> JOURNAL",SS_LEFT,620,168,200,18,hwnd,0,hMono);
         hLog=mk(L"EDIT",L"",ES_MULTILINE|ES_READONLY|WS_VSCROLL|WS_BORDER,620,188,390,402,hwnd,ID_LOG,hMono);
         hStatus=mk(L"STATIC",L"PRET.",SS_LEFT,14,600,560,18,hwnd,0,hMono);
@@ -331,6 +374,8 @@ static LRESULT CALLBACK WndProc(HWND hwnd,UINT msg,WPARAM wp,LPARAM lp){
         else if(id==ID_SYSINFO) doSysInfo();
         else if(id==ID_ADMIN) doAdmin();
         else if(id==ID_SPEC) doSpec();
+        else if(id==ID_NOEXP) doNeverExpire();
+        else if(id==ID_REPORT) doReport();
         else if(id==ID_RCMD) ShellExecuteW(0,0,L"cmd.exe",0,0,SW_SHOW);
         else if(id==ID_REBOOT){ if(MessageBoxW(0,L"Redemarrer ?",L"",MB_YESNO)==IDYES){ STARTUPINFOW si={sizeof si}; PROCESS_INFORMATION pi; wchar_t c[]=L"wpeutil reboot"; CreateProcessW(0,c,0,0,0,0,0,0,&si,&pi);} }
         else if(id==ID_OFF){ if(MessageBoxW(0,L"Eteindre ?",L"",MB_YESNO)==IDYES){ STARTUPINFOW si={sizeof si}; PROCESS_INFORMATION pi; wchar_t c[]=L"wpeutil shutdown"; CreateProcessW(0,c,0,0,0,0,0,0,&si,&pi);} }
